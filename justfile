@@ -10,7 +10,14 @@ gfx        := env("GPU_TARGET", "gfx1100")
 jobs       := num_cpus()
 scripts    := justfile_directory() / "scripts"
 
-# Default model: Inkling 2 Mini. Use another with MODEL=/path/to.gguf just serve, 4-bit (16.6 GB; fits a 20 GB card with ~16K context)
+# Default model: Qwen4-35B-A3B, 3-bit (17.2 GB on the GPU + 11.5 GB engram read from SSD). 16K context, MTP on
+qwen_repo  := "unsloth/Qwen4-35B-A3B-GGUF"
+qwen_quant := "UD-IQ3_XXS"
+qwen_model := models_dir / "Qwen4-35B-A3B-" + qwen_quant + "-00001-of-00002.gguf"
+# engram stays on SSD (lazy), MTP speculative decoding, Unsloth's thinking-mode sampling
+qwen_args  := "-np 1 --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU --spec-type draft-mtp --spec-draft-n-max 2 --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0"
+
+# Second model: Inkling 2 Mini, 4-bit (16.6 GB). MODEL=/path/to.gguf runs any single-file GGUF with the inkling recipes
 model_repo := "unsloth/Inkling-2-Mini-GGUF"
 model_file := "Inkling-2-Mini-UD-Q4_K_M.gguf"
 model      := env("MODEL", models_dir / model_file)
@@ -22,8 +29,8 @@ export HIP_VISIBLE_DEVICES := env("HIP_VISIBLE_DEVICES", "0")
 default:
     @just --list --unsorted
 
-# Everything from scratch: ROCm, build tools, llama.cpp, default model, smoke test (sudo)
-setup: rocm-install rocm-trim deps llama-clone llama-build model-download smoke
+# Everything from scratch: ROCm, build tools, llama.cpp, Qwen4, smoke test (sudo)
+setup: rocm-install rocm-trim deps llama-clone llama-build qwen-download smoke
 
 # ---------------------------------------------------------------- ROCm
 
@@ -90,6 +97,13 @@ llama-rebuild:
 
 # ---------------------------------------------------------------- models
 
+# Download Qwen4-35B-A3B (both parts, ~29 GB) and verify it
+[group('models')]
+qwen-download:
+    for part in 00001 00002; do \
+      bash {{scripts}}/download-model.sh {{qwen_repo}} {{qwen_quant}}/Qwen4-35B-A3B-{{qwen_quant}}-$part-of-00002.gguf {{models_dir}}; \
+    done
+
 # Download a GGUF from Hugging Face and verify it (default: Inkling 2 Mini Q4_K_M)
 [group('models')]
 model-download repo=model_repo file=model_file:
@@ -100,29 +114,49 @@ model-download repo=model_repo file=model_file:
 models:
     @ls -lh {{models_dir}}/*.gguf 2>/dev/null | awk '{print $5 "\t" $9}' || echo "No models in {{models_dir}}"
 
-# Chat UI + OpenAI-compatible API on http://localhost:<port>. e.g. just serve 32768
+# Qwen4 chat UI + OpenAI-compatible API on http://localhost:<port>. Keep ctx at 16K: the GPU also runs the desktop
 [group('models')]
 serve ctx="16384" port="8080" *args="":
-    {{llama_dir}}/build/bin/llama-server -m {{model}} -ngl 99 -fa on -c {{ctx}} --host 127.0.0.1 --port {{port}} {{args}}
+    {{llama_dir}}/build/bin/llama-server -m {{qwen_model}} -ngl 99 -fa on -c {{ctx}} {{qwen_args}} --host 127.0.0.1 --port {{port}} {{args}}
 
-# serve with one conversation slot and an 8-bit context cache, for longer contexts
-[group('models')]
-serve-long ctx="131072" port="8080" *args="":
-    just serve {{ctx}} {{port}} -np 1 -ctk q8_0 -ctv q8_0 {{args}}
-
-# Chat in the terminal
+# Qwen4 in the terminal
 [group('models')]
 chat ctx="16384" *args="":
+    {{llama_dir}}/build/bin/llama-cli -m {{qwen_model}} -ngl 99 -fa on -c {{ctx}} {{qwen_args}} {{args}}
+
+# Inkling 2 Mini (or MODEL=...) chat UI + API, 4 conversation slots. e.g. just serve-inkling 32768
+[group('models')]
+serve-inkling ctx="16384" port="8080" *args="":
+    {{llama_dir}}/build/bin/llama-server -m {{model}} -ngl 99 -fa on -c {{ctx}} --host 127.0.0.1 --port {{port}} {{args}}
+
+# Inkling 2 Mini with one slot and an 8-bit context cache, for long contexts
+[group('models')]
+serve-inkling-long ctx="131072" port="8080" *args="":
+    just serve-inkling {{ctx}} {{port}} -np 1 -ctk q8_0 -ctv q8_0 {{args}}
+
+# Inkling 2 Mini (or MODEL=...) in the terminal
+[group('models')]
+chat-inkling ctx="16384" *args="":
     {{llama_dir}}/build/bin/llama-cli -m {{model}} -ngl 99 -fa on -c {{ctx}} {{args}}
 
-# Benchmark prompt reading and generation speed
+# Benchmark Qwen4 prompt reading and generation speed (no MTP: llama-bench doesn't speculate)
 [group('models')]
 bench:
+    {{llama_dir}}/build/bin/llama-bench -m {{qwen_model}} -ngl 99 -fa 1 -lm mmap -lzm on -ot per_layer_token_embd=CPU -p 512,4096 -n 128
+
+# Benchmark Inkling 2 Mini (or MODEL=...)
+[group('models')]
+bench-inkling:
     {{llama_dir}}/build/bin/llama-bench -m {{model}} -ngl 99 -fa 1 -p 512,4096 -n 128
 
-# Load the model, ask one question, show reply and speed
+# Load Qwen4, ask one question, show reply and speed
 [group('models')]
 smoke:
+    bash {{scripts}}/smoke-test.sh {{llama_dir}} {{qwen_model}} 18080 {{qwen_args}}
+
+# Load Inkling 2 Mini (or MODEL=...), ask one question
+[group('models')]
+smoke-inkling:
     bash {{scripts}}/smoke-test.sh {{llama_dir}} {{model}}
 
 # Stop any running llama-server
